@@ -1,3 +1,123 @@
+
+const ANNUAL_CLOSE_CATEGORY = "retiro del propietario - cierre anual";
+const ANNUAL_RESERVE = 300;
+function isAnnualClose(item) {
+  return item.category === ANNUAL_CLOSE_CATEGORY && String(item.id).startsWith("eea-close-");
+}
+function annualClosures(data) {
+  const result = [];
+  for (const item of data.expenses || []) {
+    if (!isAnnualClose(item)) continue;
+    try {
+      const summary = JSON.parse(item.notes);
+      if (summary.version === 1 && Number.isInteger(summary.year) && Number.isFinite(summary.closingCash) &&
+          !result.some(x => x.year === summary.year)) result.push(summary);
+    } catch (_) {}
+  }
+  return result.sort((a,b) => a.year - b.year);
+}
+function annualClosePlan(data, year, today, balances) {
+  const end = year + "-12-25";
+  const history = annualClosures(data);
+  if (history.some(x => x.year === year)) throw Error("Este año ya fue cerrado.");
+  if (history.some(x => x.year > year)) throw Error("Ya existe un cierre posterior.");
+  if (today < end) throw Error("El cierre estará disponible a partir del 25 de diciembre.");
+  const previous = history.at(-1);
+  const start = previous ? previous.year + "-12-26" : year + "-01-01";
+  const rows = [...data.incomes, ...data.expenses, ...data.teacherPayments, ...data.investments];
+  if (rows.some(x => !/^\d{4}-\d{2}-\d{2}$/.test(x.date) || x.date > end))
+    throw Error("Hay movimientos posteriores al corte o sin fecha válida. Revisa los registros antes de cerrar.");
+  const cents = n => Math.round(Number(n) * 100);
+  const cash = balances.filter(x => x.name === "Efectivo USD");
+  if (cash.length !== 1 || balances.some(x => !Number.isFinite(Number(x.current)) || cents(x.current) < 0))
+    throw Error("Revisa las cuentas: debe existir Efectivo USD y no haber saldos negativos.");
+  if (new Set(balances.map(x => x.name)).size !== balances.length)
+    throw Error("Hay cuentas duplicadas. Revísalas primero.");
+  if (cents(cash[0].current) < ANNUAL_RESERVE * 100)
+    throw Error("La cuenta Efectivo USD necesita al menos $300. Concilia las cuentas antes del cierre.");
+  const period = computePeriodBreakdown(data, start, end);
+  const closingCash = balances.reduce((sum,x) => sum + cents(x.current), 0) / 100;
+  const summary = {
+    version: 1, year, start, end, closingCash, reserve: ANNUAL_RESERVE,
+    withdrawal: (cents(closingCash) - ANNUAL_RESERVE * 100) / 100,
+    income: period.income, operational: period.operational, teachers: period.teachers,
+    investments: period.investments, net: period.balance,
+    activeStudents: data.students.filter(x => normalizeStudentStatus(x.status) === "Activo").length,
+    accounts: balances.map(x => ({name:x.name, balance:cents(x.current)/100}))
+  };
+  const sorted = [...balances].sort((a,b) => a.name.localeCompare(b.name));
+  const withdrawals = sorted.map((x,i) => ({
+    id: "eea-close-" + year + "-" + i,
+    date: end, createdAt: new Date().toISOString(),
+    description: "Retiro del propietario - cierre " + year,
+    category: ANNUAL_CLOSE_CATEGORY,
+    amount: (cents(x.current) - (x.name === "Efectivo USD" ? ANNUAL_RESERVE * 100 : 0))/100,
+    account: x.name, notes: JSON.stringify(summary)
+  })).filter(x => x.amount > 0);
+  if (!withdrawals.length) withdrawals.push({
+    id:"eea-close-" + year + "-0", date:end, createdAt:new Date().toISOString(),
+    description:"Cierre anual sin retiro " + year, category:ANNUAL_CLOSE_CATEGORY,
+    amount:0, account:"Efectivo USD", notes:JSON.stringify(summary)
+  });
+  return {summary, withdrawals};
+}
+function annualToday() {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {timeZone:"America/Managua", year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date()).map(p=>[p.type,p.value]));
+  return parts.year+"-"+parts.month+"-"+parts.day;
+}
+function annualPreview(data, year, today) {
+  return annualClosePlan(data, year, today, getAccountBalances(data));
+}
+function renderAnnualClose(data) {
+  const panel = document.querySelector("#annualClosePanel");
+  if (!panel) return;
+  const today = annualToday();
+  const year = Number(today.slice(0,4));
+  const history = annualClosures(data);
+  const periodStart = history.at(-1) ? history.at(-1).year+"-12-26" : year+"-01-01";
+  const period = computePeriodBreakdown(data, periodStart, today);
+  const cash = getAccountBalances(data).reduce((sum,x)=>sum+Math.round(x.current*100),0)/100;
+  panel.querySelector("#annualPreview").textContent = "Período activo desde " + periodStart + " · Ingresos: " + formatCurrency(period.income) + " · Resultado: " + formatCurrency(period.balance) + " · Caja actual: " + formatCurrency(cash);
+  const tbody = panel.querySelector("#annualHistory");
+  tbody.innerHTML = history.length ? history.map((x,i) => {
+    const prev = history[i-1];
+    const growth = prev && prev.income > 0 ? ((x.income-prev.income)/prev.income*100).toFixed(1)+"%" : "—";
+    return "<tr>"+[x.year, x.end, formatCurrency(x.income), formatCurrency(x.operational+x.teachers+x.investments), formatCurrency(x.net), formatCurrency(x.closingCash), formatCurrency(x.withdrawal), formatCurrency(x.reserve), x.activeStudents, growth].map(v=>"<td>"+escapeHtml(String(v))+"</td>").join("")+"</tr>";
+  }).join("") : '<tr><td colspan="10">Todavía no hay cierres anuales registrados.</td></tr>';
+  const button = panel.querySelector("#annualCloseBtn");
+  const status = panel.querySelector("#annualCloseStatus");
+  const download = panel.querySelector("#annualDownload");
+  download.disabled = !history.length;
+  download.onclick = () => {
+    const link = document.createElement("a");
+    const url = URL.createObjectURL(new Blob([JSON.stringify(history,null,2)],{type:"application/json"}));
+    link.href=url; link.download="EEA-cierres-anuales.json"; link.click(); setTimeout(()=>URL.revokeObjectURL(url),1000);
+  };
+  button.disabled = true;
+  if (window.eeaVista || window.eeaRemoteFailed) { status.textContent="El cierre requiere conexión autenticada con la nube."; return; }
+  try {
+    const plan = annualPreview(data,year,today);
+    status.textContent="Caja antes del cierre: "+formatCurrency(plan.summary.closingCash)+" · Retiro: "+formatCurrency(plan.summary.withdrawal)+" · Fondo: $300.00";
+    button.disabled = false;
+  } catch(e) { status.textContent=e.message; return; }
+  button.onclick = async () => {
+    button.disabled=true;
+    try {
+      if (remoteSyncTimer) throw Error("Hay cambios pendientes de sincronizar. Recarga la página antes del cierre.");
+      await remoteSyncPromise;
+      const fresh = await fetchAllDataFromSupabase();
+      const plan = annualPreview(fresh,year,annualToday());
+      const message = "Cierre "+year+": caja "+formatCurrency(plan.summary.closingCash)+", retiro "+formatCurrency(plan.summary.withdrawal)+", fondo $300. Confirma que retiraste físicamente ese dinero y que todas las cuentas están conciliadas. Se conservan estudiantes e historial.";
+      if (!window.confirm(message) || window.prompt("Escribe CERRAR "+year+" para confirmar.") !== "CERRAR "+year) { button.disabled=false; return; }
+      const {error} = await supabaseClient.from("expenses").insert(plan.withdrawals.map(mapExpenseAppToRow));
+      if (error) throw error;
+      const updated = await fetchAllDataFromSupabase();
+      saveData(updated,{skipRemote:true});
+      window.location.reload();
+    } catch(e) { status.textContent="No se pudo verificar el cierre: "+(e.message || "Error de nube")+". Recarga antes de reintentar."; }
+  };
+}
+
 const STORAGE_KEY = "eea_finances_app_v4";
 const SESSION_KEY = "eea_finances_session";
 const DELETE_CODE = "8681";
@@ -634,6 +754,17 @@ function mergeRecordsByKey(first = [], second = [], keyBuilder) {
   return Array.from(map.values());
 }
 
+async function fetchAllRows(table, ascending = false) {
+  const collected = [];
+  const pageSize = 500;
+  for (let start=0;;start+=pageSize) {
+    const response = await supabaseClient.from(table).select("*").order("created_at",{ascending}).order("id",{ascending:true}).range(start,start+pageSize-1);
+    if (response.error) return response;
+    const rows = response.data || [];
+    collected.push(...rows);
+    if (rows.length < pageSize) return {data:collected,error:null};
+  }
+}
 async function fetchAllDataFromSupabase() {
   const [
     studentsResponse,
@@ -645,13 +776,13 @@ async function fetchAllDataFromSupabase() {
     accountsResponse,
     settingsResponse
   ] = await Promise.all([
-    supabaseClient.from("students").select("*").order("created_at", { ascending: false }),
-    supabaseClient.from("teachers").select("*").order("created_at", { ascending: false }),
-    supabaseClient.from("incomes").select("*").order("created_at", { ascending: false }),
-    supabaseClient.from("expenses").select("*").order("created_at", { ascending: false }),
-    supabaseClient.from("teacher_payments").select("*").order("created_at", { ascending: false }),
-    supabaseClient.from("investments").select("*").order("created_at", { ascending: false }),
-    supabaseClient.from("accounts").select("*").order("created_at", { ascending: true }),
+    fetchAllRows("students", false),
+    fetchAllRows("teachers", false),
+    fetchAllRows("incomes", false),
+    fetchAllRows("expenses", false),
+    fetchAllRows("teacher_payments", false),
+    fetchAllRows("investments", false),
+    fetchAllRows("accounts", true),
     supabaseClient.from("app_settings").select("*").order("id", { ascending: true }).limit(1)
   ]);
 
@@ -718,10 +849,11 @@ async function upsertRows(table, rows) {
 
 async function deleteMissingRows(table, items) {
   const localIds = new Set((items || []).map((item) => item.id).filter(Boolean));
-  const { data, error } = await supabaseClient.from(table).select("id");
+  const { data, error } = await supabaseClient.from(table).select(table === "expenses" ? "id,category" : "id");
   if (error) throw error;
 
   const missingIds = (data || [])
+    .filter(item => table !== "expenses" || !isAnnualClose(item))
     .map((item) => item.id)
     .filter((id) => id && !localIds.has(id));
 
@@ -1084,6 +1216,7 @@ function bindResetButtons() {
       const confirmed = window.confirm("Se borrar\u00E1n todos los datos guardados. \u00BFDeseas continuar?");
       if (!confirmed) return;
 
+      if ((window.__EEA_DATA__?.expenses || []).some(isAnnualClose)) { toast("No se puede resetear una academia con cierres históricos."); return; }
       const emptyData = createEmptyData();
 
       if (remoteSyncTimer) {
@@ -1133,7 +1266,8 @@ function renderDashboard(data) {
   setText("dashboardStudentsPending", String(studentStats.pending));
   setText("dashboardStudentsLate", String(studentStats.late));
 
-  const recent = buildRecentMovementsWithRunningBalance(data).slice(0, 8);
+  const lastClose = annualClosures(data).at(-1);
+  const recent = buildRecentMovementsWithRunningBalance(data).filter(item => !lastClose || item.date > lastClose.end).slice(0, 8);
   const movementContainer = document.getElementById("recentMovements");
 
   const recentIncome = recent
@@ -2569,6 +2703,7 @@ function bindDeleteExpenseButtons(data) {
   document.querySelectorAll("[data-delete-expense]").forEach((button) => {
     button.onclick = () => {
       const id = button.getAttribute("data-delete-expense");
+      if (data.expenses.some(item => item.id === id && isAnnualClose(item))) { toast("El cierre anual se conserva en el historial."); return; }
       if (!confirmDelete()) return;
 
       data.expenses = data.expenses.filter((item) => item.id !== id);
@@ -3385,6 +3520,7 @@ function renderInvestmentsPage(data) {
 }
 
 function renderReportsPage(data) {
+  renderAnnualClose(data);
   const startInput = document.getElementById("reportStartDate");
   const endInput = document.getElementById("reportEndDate");
   const applyButton = document.getElementById("applyReportDateBtn");
@@ -3392,8 +3528,10 @@ function renderReportsPage(data) {
   const downloadButton = document.getElementById("downloadMonthlyReportBtn");
 
   const now = new Date();
-  const defaultStart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`;
-  const defaultEnd = todayValue();
+  const monthStart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`;
+  const lastClose = annualClosures(data).at(-1);
+  const defaultStart = lastClose ? [monthStart, lastClose.year+"-12-26"].sort().at(-1) : monthStart;
+  const defaultEnd = [todayValue(), defaultStart].sort().at(-1);
 
   if (startInput && !startInput.value) startInput.value = defaultStart;
   if (endInput && !endInput.value) endInput.value = defaultEnd;
@@ -3536,7 +3674,7 @@ function computePeriodBreakdown(data, startDate, endDate) {
     .reduce((sum, item) => sum + Number(item.amount || 0), 0);
 
   const income = total(data.incomes);
-  const operational = total(data.expenses);
+  const operational = total(data.expenses.filter(item => !isAnnualClose(item)));
   const teachers = total(data.teacherPayments);
   const investments = total(data.investments);
   const totalExpenses = operational + teachers + investments;
@@ -3553,7 +3691,7 @@ function computeMonthlyBreakdown(data) {
     .reduce((sum, item) => sum + Number(item.amount || 0), 0);
 
   const operational = data.expenses
-    .filter((item) => isSameMonth(item.date, month, year))
+    .filter((item) => !isAnnualClose(item) && isSameMonth(item.date, month, year))
     .reduce((sum, item) => sum + Number(item.amount || 0), 0);
 
   const teachers = data.teacherPayments
@@ -3578,9 +3716,11 @@ function computeMonthlyBreakdown(data) {
 }
 
 function computeMetrics(data) {
+  const lastClose = annualClosures(data).at(-1);
+  const active = item => !lastClose || item.date > lastClose.end;
   const totalIncome = sumBy(data.incomes, "amount");
   const totalExpenses =
-    sumBy(data.expenses, "amount") +
+    sumBy(data.expenses.filter(item => !isAnnualClose(item)), "amount") +
     sumBy(data.teacherPayments, "amount") +
     sumBy(data.investments, "amount");
 
@@ -3589,13 +3729,13 @@ function computeMetrics(data) {
   const year = currentYear();
 
   const incomesMonth = data.incomes
-    .filter((item) => isSameMonth(item.date, month, year))
+    .filter((item) => active(item) && isSameMonth(item.date, month, year))
     .reduce((sum, item) => sum + Number(item.amount || 0), 0);
 
   const expensesMonth =
-    data.expenses.filter((item) => isSameMonth(item.date, month, year)).reduce((sum, item) => sum + Number(item.amount || 0), 0) +
-    data.teacherPayments.filter((item) => isSameMonth(item.date, month, year)).reduce((sum, item) => sum + Number(item.amount || 0), 0) +
-    data.investments.filter((item) => isSameMonth(item.date, month, year)).reduce((sum, item) => sum + Number(item.amount || 0), 0);
+    data.expenses.filter((item) => active(item) && !isAnnualClose(item) && isSameMonth(item.date, month, year)).reduce((sum, item) => sum + Number(item.amount || 0), 0) +
+    data.teacherPayments.filter((item) => active(item) && isSameMonth(item.date, month, year)).reduce((sum, item) => sum + Number(item.amount || 0), 0) +
+    data.investments.filter((item) => active(item) && isSameMonth(item.date, month, year)).reduce((sum, item) => sum + Number(item.amount || 0), 0);
 
   const balanceMonth = incomesMonth - expensesMonth;
   const cajaTotal = getAccountBalances(data).reduce((sum, item) => sum + item.current, 0);
@@ -3765,7 +3905,7 @@ function buildRecentMovementsWithRunningBalance(data) {
 
 function buildCategoryReportForPeriod(data, startDate, endDate) {
   const map = {};
-  data.expenses.filter((item) => isDateInRange(item.date, startDate, endDate))
+  data.expenses.filter((item) => !isAnnualClose(item) && isDateInRange(item.date, startDate, endDate))
     .forEach((item) => addToMap(map, `Gasto: ${capitalize(item.category)}`, item.amount));
   data.investments.filter((item) => isDateInRange(item.date, startDate, endDate))
     .forEach((item) => addToMap(map, `Inversión: ${capitalize(item.category)}`, item.amount));
@@ -3783,7 +3923,7 @@ function buildCategoryReportFromMonth(data) {
   const map = {};
 
   data.expenses
-    .filter((item) => isSameMonth(item.date, month, year))
+    .filter((item) => !isAnnualClose(item) && isSameMonth(item.date, month, year))
     .forEach((item) => addToMap(map, `Gasto: ${capitalize(item.category)}`, item.amount));
 
   data.investments
@@ -3858,7 +3998,7 @@ function buildDueDate(dueDay) {
 
 function downloadPeriodReport(data, studentStats, startDate, endDate) {
   const incomes = data.incomes.filter((item) => isDateInRange(item.date, startDate, endDate));
-  const expenses = data.expenses.filter((item) => isDateInRange(item.date, startDate, endDate));
+  const expenses = data.expenses.filter((item) => !isAnnualClose(item) && isDateInRange(item.date, startDate, endDate));
   const teachers = data.teacherPayments.filter((item) => isDateInRange(item.date, startDate, endDate));
   const investments = data.investments.filter((item) => isDateInRange(item.date, startDate, endDate));
   const enrollments = data.students.filter((item) => {
